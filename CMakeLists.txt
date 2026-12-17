@@ -3,7 +3,10 @@ cmake_minimum_required(VERSION 3.25)
 
 project(MC189_360 C)
 
-add_executable(MC189_360 main.c)
+add_executable(MC189_360
+    main.c
+    src/world.c
+)
 
 set_target_properties(MC189_360 PROPERTIES
     C_STANDARD 17
