@@ -35,13 +35,14 @@ jobs:
             curl xz-utils patch python3 \
             cmake ninja-build git
 
-      - name: Build PowerPC toolchain
+            - name: Build PowerPC toolchain
         working-directory: xsdk
         run: |
+          chmod +x ./tools/toolchain/build.sh
           PREFIX="$HOME/xsdk-gcc" \
           WORK="$HOME/xsdk-gcc-work" \
           JOBS=2 \
-          ./tools/toolchain/build.sh
+          bash ./tools/toolchain/build.sh
 
       - name: Build XSDK library
         working-directory: xsdk
