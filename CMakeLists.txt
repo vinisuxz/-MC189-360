@@ -19,6 +19,8 @@ target_compile_options(MC189_360 PRIVATE
     -Werror
 )
 
+xsdk_add_shaders(MC189_360 terrain.vert terrain.frag)
+
 xsdk_add_xex(MC189_360
     NAME "Minecraft 1.8.9"
 )
