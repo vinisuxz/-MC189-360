@@ -1,0 +1,67 @@
+
+name: Build Minecraft 1.8.9 Xbox 360
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile MC189_360
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Checkout XSDK
+        uses: actions/checkout@v4
+        with:
+          repository: xenosworks/xsdk
+          path: xsdk
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bison flex texinfo \
+            libgmp-dev libmpfr-dev libmpc-dev \
+            curl xz-utils patch python3 \
+            cmake ninja-build git
+
+      - name: Build PowerPC toolchain
+        working-directory: xsdk
+        run: |
+          PREFIX="$HOME/xsdk-gcc" \
+          WORK="$HOME/xsdk-gcc-work" \
+          JOBS=2 \
+          ./tools/toolchain/build.sh
+
+      - name: Build XSDK library
+        working-directory: xsdk
+        run: |
+          make -j2 build/libxsdk.a build/host/libxsc.so
+
+      - name: Configure Minecraft project
+        run: |
+          cmake -S . -B build-game -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/xsdk/cmake/xsdk.cmake" \
+            -DXSDK_TOOLCHAIN="$HOME/xsdk-gcc" \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+
+      - name: Compile Xbox 360 executable
+        run: |
+          cmake --build build-game
+
+      - name: Upload XEX
+        uses: actions/upload-artifact@v4
+        with:
+          name: MC189-360-XEX
+          path: build-game/MC189_360.xex
+          if-no-files-found: error
