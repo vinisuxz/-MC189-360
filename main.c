@@ -17,7 +17,6 @@ enum {
     SWAP_INTERVAL = 1,
     BEGIN_TIMEOUT_MS = 5000,
     CLEAR_ARGB = 0xFF87CEEB,
-
     TERRAIN_SIZE = 8,
     MAX_FACES = 512,
     VERTEX_FLOATS = 6,
@@ -49,12 +48,6 @@ typedef struct {
 
 static float cpu_vertices[MAX_FACES * 4 * VERTEX_FLOATS];
 static uint16_t cpu_indices[MAX_FACES * 6];
-
-static const uint32_t vertex_bytes =
-    MAX_FACES * 4 * VERTEX_FLOATS * sizeof(float);
-
-static const uint32_t index_bytes =
-    MAX_FACES * 6 * sizeof(uint16_t);
 
 static int block_height(int x, int z)
 {
@@ -138,62 +131,59 @@ static bool make_terrain_mesh(Terrain *terrain)
 {
     terrain->face_count = 0;
 
-    for (int x = 0; x < TERRAIN_SIZE; x++) {
-        for (int z = 0; z < TERRAIN_SIZE; z++) {
-            const int height = block_height(x, z);
+    for (uint32_t x = 0; x < TERRAIN_SIZE; x++) {
+        for (uint32_t z = 0; z < TERRAIN_SIZE; z++) {
+            const int height = block_height((int)x, (int)z);
 
             for (int y = 0; y < height; y++) {
                 const bool sides[6] = {
-                    x + 1 >= TERRAIN_SIZE ||
-                        y >= block_height(x + 1, z),
+                    x + 1u >= TERRAIN_SIZE ||
+                        y >= block_height((int)x + 1, (int)z),
 
-                    x == 0 ||
-                        y >= block_height(x - 1, z),
+                    x == 0u ||
+                        y >= block_height((int)x - 1, (int)z),
 
                     y == height - 1,
-
                     y == 0,
 
-                    z + 1 >= TERRAIN_SIZE ||
-                        y >= block_height(x, z + 1),
+                    z + 1u >= TERRAIN_SIZE ||
+                        y >= block_height((int)x, (int)z + 1),
 
-                    z == 0 ||
-                        y >= block_height(x, z - 1)
+                    z == 0u ||
+                        y >= block_height((int)x, (int)z - 1)
                 };
 
                 for (int f = 0; f < 6; f++) {
                     if (sides[f] &&
-                        !add_face(terrain, x - 4, y - 1, z - 4, f))
+                        !add_face(
+                            terrain,
+                            (int)x - 4,
+                            y - 1,
+                            (int)z - 4,
+                            f
+                        ))
                         return false;
                 }
             }
         }
     }
 
-    terrain->vertices = xsdk_gpu_alloc(
-        terrain->face_count * 4 * VERTEX_FLOATS * sizeof(float)
-    );
+    const uint32_t vertex_size =
+        terrain->face_count * 4 * VERTEX_FLOATS * sizeof(float);
 
-    terrain->indices = xsdk_gpu_alloc(
-        terrain->face_count * 6 * sizeof(uint16_t)
-    );
+    const uint32_t index_size =
+        terrain->face_count * 6 * sizeof(uint16_t);
+
+    terrain->vertices = xsdk_gpu_alloc(vertex_size);
+    terrain->indices = xsdk_gpu_alloc(index_size);
 
     if (!terrain->vertices || !terrain->indices) {
-        xsdk_log_write("Terrain: GPU memory allocation failed");
+        xsdk_log_write("Terrain: GPU allocation failed");
         return false;
     }
 
-    write_gpu(
-        terrain->vertices,
-        cpu_vertices,
-        terrain->face_count * 4 * VERTEX_FLOATS * sizeof(float)
-    );
-
-    write_gpu(
-        terrain->indices,
-        cpu_indices,
-        terrain->face_count * 6 * sizeof(uint16_t)
-    );
+    write_gpu(terrain->vertices, cpu_vertices, vertex_size);
+    write_gpu(terrain->indices, cpu_indices, index_size);
 
     return true;
 }
@@ -206,9 +196,10 @@ static Matrix multiply(const Matrix *a, const Matrix *b)
         for (uint32_t row = 0; row < 4; row++) {
             float sum = 0.0f;
 
-            for (uint32_t k = 0; k < 4; k++)
+            for (uint32_t k = 0; k < 4; k++) {
                 sum += a->m[k * 4 + row] *
                        b->m[column * 4 + k];
+            }
 
             result.m[column * 4 + row] = sum;
         }
@@ -222,7 +213,6 @@ static Matrix camera_matrix(float yaw, float pitch, float aspect)
     const float near_plane = 0.1f;
     const float far_plane = 100.0f;
     const float f = 1.0f / tanf(0.5f);
-
     const float fz = far_plane / (near_plane - far_plane);
 
     const Matrix projection = {{
@@ -277,15 +267,15 @@ static bool make_terrain(Terrain *terrain)
 {
     NTSTATUS status = xsdk_shader_load(
         &terrain->vertex,
-        MC189_360_vert.container,
-        MC189_360_vert.container_bytes
+        terrain_vert.container,
+        terrain_vert.container_bytes
     );
 
     if (NT_SUCCESS(status)) {
         status = xsdk_shader_load(
             &terrain->pixel,
-            MC189_360_frag.container,
-            MC189_360_frag.container_bytes
+            terrain_frag.container,
+            terrain_frag.container_bytes
         );
     }
 
@@ -312,7 +302,10 @@ static bool make_terrain(Terrain *terrain)
     }
 
     if (!NT_SUCCESS(status)) {
-        xsdk_log_write("Terrain: shader loading failed");
+        xsdk_log_write(
+            "Terrain: shader loading failed: 0x%08X",
+            (unsigned)status
+        );
         return false;
     }
 
@@ -343,19 +336,22 @@ static void draw_terrain(
         &terrain->pixel
     );
 
-    xsdk_built_shader_set_literals(&MC189_360_vert);
-    xsdk_built_shader_set_literals(&MC189_360_frag);
+    xsdk_built_shader_set_literals(&terrain_vert);
+    xsdk_built_shader_set_literals(&terrain_frag);
 
     xsdk_gpu_set_vertex_constants(
-        MC189_360_VERT_PUSH,
+        TERRAIN_VERT_PUSH,
         matrix->m,
-        MC189_360_VERT_PUSH_REGISTERS
+        TERRAIN_VERT_PUSH_REGISTERS
     );
+
+    const uint32_t vertex_size =
+        terrain->face_count * 4 * VERTEX_FLOATS * sizeof(float);
 
     xsdk_gpu_set_vertices(
         0,
         xsdk_gpu_address(terrain->vertices),
-        terrain->face_count * 4 * VERTEX_FLOATS * sizeof(float)
+        vertex_size
     );
 
     xsdk_gpu_draw_indexed(
@@ -375,7 +371,7 @@ static void draw_terrain(
 
 int main(void)
 {
-    xsdk_log_write("MC189_360: starting 3D terrain");
+    xsdk_log_write("MC189_360: starting terrain");
 
     NTSTATUS status = xsdk_splash_show(1500);
 
@@ -393,7 +389,6 @@ int main(void)
 
     if (!make_terrain(&terrain)) {
         xsdk_log_write("Terrain initialization failed");
-        xsdk_gpu_close();
         return 1;
     }
 
@@ -424,19 +419,18 @@ int main(void)
     while (true) {
         INPUT_STATE input = {0};
 
-        if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS) {
-            if (input.gamepad.buttons & INPUT_GAMEPAD_BACK)
-                break;
+        if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS &&
+            (input.gamepad.buttons & INPUT_GAMEPAD_BACK))
+            break;
 
-            yaw += 0.035f * stick_value(input.gamepad.thumb_lx);
-            pitch -= 0.025f * stick_value(input.gamepad.thumb_ly);
+        yaw += 0.035f * stick_value(input.gamepad.thumb_lx);
+        pitch -= 0.025f * stick_value(input.gamepad.thumb_ly);
 
-            if (pitch < 0.15f)
-                pitch = 0.15f;
+        if (pitch < 0.15f)
+            pitch = 0.15f;
 
-            if (pitch > 1.20f)
-                pitch = 1.20f;
-        }
+        if (pitch > 1.20f)
+            pitch = 1.20f;
 
         uint32_t address = 0;
 
