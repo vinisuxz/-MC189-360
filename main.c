@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "src/world.h"
 #include "MC189_360_shaders.h"
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
@@ -17,8 +18,7 @@ enum {
     SWAP_INTERVAL = 1,
     BEGIN_TIMEOUT_MS = 5000,
     CLEAR_ARGB = 0xFF87CEEB,
-    TERRAIN_SIZE = 8,
-    MAX_FACES = 512,
+    MAX_FACES = 4096,
     VERTEX_FLOATS = 6,
     STRIDE_BYTES = 24,
     COLOR_OFFSET_BYTES = 12
@@ -51,7 +51,38 @@ static uint16_t cpu_indices[MAX_FACES * 6];
 
 static int block_height(int x, int z)
 {
-    return 2 + ((x * 3 + z * 5 + x * z) % 3);
+    return 3 + ((x * 3 + z * 5 + x * z) % 5);
+}
+
+static bool generate_chunk(MCChunk *chunk)
+{
+    if (!chunk)
+        return false;
+
+    for (int x = 0; x < MC_CHUNK_SIZE; x++) {
+        for (int z = 0; z < MC_CHUNK_SIZE; z++) {
+            int height = block_height(x, z);
+
+            for (int y = 0; y < height; y++) {
+                uint8_t id;
+
+                if (y == height - 1)
+                    id = 2; /* Grama */
+                else if (y >= height - 3)
+                    id = 3; /* Terra */
+                else
+                    id = 1; /* Pedra */
+
+                if (!mc_chunk_set_block(
+                    chunk, x, y, z, id, 0
+                )) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
 }
 
 static void write_gpu(
@@ -62,11 +93,20 @@ static void write_gpu(
 {
     for (uint32_t i = 0; i < size / 4; i++) {
         uint32_t word;
-        memcpy(&word, (const uint8_t *)data + i * 4, 4);
+
+        memcpy(
+            &word,
+            (const uint8_t *)data + i * 4,
+            4
+        );
+
         memory[i] = word;
     }
 
-    xsdk_gpu_invalidate(xsdk_gpu_address(memory), size);
+    xsdk_gpu_invalidate(
+        xsdk_gpu_address(memory),
+        size
+    );
 }
 
 static bool add_face(
@@ -74,39 +114,59 @@ static bool add_face(
     int x,
     int y,
     int z,
-    int face
+    int face,
+    uint8_t block
 )
 {
     if (terrain->face_count >= MAX_FACES)
         return false;
 
-    static const float grass[3] = {0.25f, 0.72f, 0.18f};
-    static const float dirt[3]  = {0.48f, 0.29f, 0.13f};
-    static const float stone[3] = {0.48f, 0.48f, 0.48f};
+    static const float grass[3] = {
+        0.25f, 0.72f, 0.18f
+    };
+
+    static const float dirt[3] = {
+        0.48f, 0.29f, 0.13f
+    };
+
+    static const float stone[3] = {
+        0.48f, 0.48f, 0.48f
+    };
 
     const float *color = dirt;
 
-    if (face == 2)
-        color = grass;
-    else if (face == 3)
+    if (block == 1) {
         color = stone;
+    } else if (block == 2 && face == 2) {
+        color = grass;
+    }
 
-    const uint32_t base = terrain->face_count * 4;
+    const uint32_t base =
+        terrain->face_count * 4;
 
     for (uint32_t c = 0; c < 4; c++) {
-        const float across = (c & 1) ? 1.0f : -1.0f;
-        const float up = (c & 2) ? 1.0f : -1.0f;
+        const float across =
+            (c & 1) ? 1.0f : -1.0f;
+
+        const float up =
+            (c & 2) ? 1.0f : -1.0f;
 
         float *v = &cpu_vertices[
-            (terrain->face_count * 4 + c) * VERTEX_FLOATS
+            (terrain->face_count * 4 + c) *
+            VERTEX_FLOATS
         ];
 
         for (uint32_t axis = 0; axis < 3; axis++) {
             v[axis] =
-                (float)(axis == 0 ? x : axis == 1 ? y : z) + 0.5f *
-                (faces[face][0][axis] +
-                 across * faces[face][1][axis] +
-                 up * faces[face][2][axis]);
+                (float)(
+                    axis == 0 ? x :
+                    axis == 1 ? y : z
+                ) +
+                0.5f * (
+                    faces[face][0][axis] +
+                    across * faces[face][1][axis] +
+                    up * faces[face][2][axis]
+                );
         }
 
         v[3] = color[0];
@@ -114,7 +174,8 @@ static bool add_face(
         v[5] = color[2];
     }
 
-    const uint32_t i = terrain->face_count * 6;
+    const uint32_t i =
+        terrain->face_count * 6;
 
     cpu_indices[i + 0] = (uint16_t)base;
     cpu_indices[i + 1] = (uint16_t)(base + 1);
@@ -124,71 +185,110 @@ static bool add_face(
     cpu_indices[i + 5] = (uint16_t)(base + 3);
 
     terrain->face_count++;
+
     return true;
 }
 
-static bool make_terrain_mesh(Terrain *terrain)
+static bool make_terrain_mesh(
+    Terrain *terrain,
+    const MCChunk *chunk
+)
 {
     terrain->face_count = 0;
 
-    for (uint32_t x = 0; x < TERRAIN_SIZE; x++) {
-        for (uint32_t z = 0; z < TERRAIN_SIZE; z++) {
-            const int height = block_height((int)x, (int)z);
+    for (int x = 0; x < MC_CHUNK_SIZE; x++) {
+        for (int z = 0; z < MC_CHUNK_SIZE; z++) {
+            for (int y = 0; y < MC_WORLD_HEIGHT; y++) {
+                uint8_t block =
+                    mc_chunk_get_block(
+                        chunk, x, y, z
+                    );
 
-            for (int y = 0; y < height; y++) {
-                const bool sides[6] = {
-                    x + 1u >= TERRAIN_SIZE ||
-                        y >= block_height((int)x + 1, (int)z),
+                if (block == 0)
+                    continue;
 
-                    x == 0u ||
-                        y >= block_height((int)x - 1, (int)z),
-
-                    y == height - 1,
-                    y == 0,
-
-                    z + 1u >= TERRAIN_SIZE ||
-                        y >= block_height((int)x, (int)z + 1),
-
-                    z == 0u ||
-                        y >= block_height((int)x, (int)z - 1)
+                const int nx[6] = {
+                    x + 1, x - 1, x, x, x, x
                 };
 
-                for (int f = 0; f < 6; f++) {
-                    if (sides[f] &&
-                        !add_face(
-                            terrain,
-                            (int)x - 4,
-                            y - 1,
-                            (int)z - 4,
-                            f
-                        ))
+                const int ny[6] = {
+                    y, y, y + 1, y - 1, y, y
+                };
+
+                const int nz[6] = {
+                    z, z, z, z, z + 1, z - 1
+                };
+
+                for (int face = 0; face < 6; face++) {
+                    uint8_t neighbor =
+                        mc_chunk_get_block(
+                            chunk,
+                            nx[face],
+                            ny[face],
+                            nz[face]
+                        );
+
+                    if (neighbor != 0)
+                        continue;
+
+                    if (!add_face(
+                        terrain,
+                        x - 8,
+                        y - 1,
+                        z - 8,
+                        face,
+                        block
+                    )) {
+                        xsdk_log_write(
+                            "Chunk: face limit reached"
+                        );
                         return false;
+                    }
                 }
             }
         }
     }
 
     const uint32_t vertex_size =
-        terrain->face_count * 4 * VERTEX_FLOATS * sizeof(float);
+        terrain->face_count * 4 *
+        VERTEX_FLOATS * sizeof(float);
 
     const uint32_t index_size =
-        terrain->face_count * 6 * sizeof(uint16_t);
+        terrain->face_count * 6 *
+        sizeof(uint16_t);
 
-    terrain->vertices = xsdk_gpu_alloc(vertex_size);
-    terrain->indices = xsdk_gpu_alloc(index_size);
+    terrain->vertices =
+        xsdk_gpu_alloc(vertex_size);
+
+    terrain->indices =
+        xsdk_gpu_alloc(index_size);
 
     if (!terrain->vertices || !terrain->indices) {
-        xsdk_log_write("Terrain: GPU allocation failed");
+        xsdk_log_write(
+            "Chunk: GPU allocation failed"
+        );
         return false;
     }
 
-    write_gpu(terrain->vertices, cpu_vertices, vertex_size);
-    write_gpu(terrain->indices, cpu_indices, index_size);
+    write_gpu(
+        terrain->vertices,
+        cpu_vertices,
+        vertex_size
+    );
+
+    write_gpu(
+        terrain->indices,
+        cpu_indices,
+        index_size
+    );
 
     return true;
 }
 
-static Matrix multiply(const Matrix *a, const Matrix *b)
+static Matrix multiply(
+    const Matrix *a,
+    const Matrix *b
+)
 {
     Matrix result;
 
@@ -197,8 +297,9 @@ static Matrix multiply(const Matrix *a, const Matrix *b)
             float sum = 0.0f;
 
             for (uint32_t k = 0; k < 4; k++) {
-                sum += a->m[k * 4 + row] *
-                       b->m[column * 4 + k];
+                sum +=
+                    a->m[k * 4 + row] *
+                    b->m[column * 4 + k];
             }
 
             result.m[column * 4 + row] = sum;
@@ -208,12 +309,17 @@ static Matrix multiply(const Matrix *a, const Matrix *b)
     return result;
 }
 
-static Matrix camera_matrix(float yaw, float pitch, float aspect)
+static Matrix camera_matrix(
+    float yaw,
+    float pitch,
+    float aspect
+)
 {
     const float near_plane = 0.1f;
     const float far_plane = 100.0f;
     const float f = 1.0f / tanf(0.5f);
-    const float fz = far_plane / (near_plane - far_plane);
+    const float fz =
+        far_plane / (near_plane - far_plane);
 
     const Matrix projection = {{
         f / aspect, 0, 0, 0,
@@ -249,8 +355,11 @@ static Matrix camera_matrix(float yaw, float pitch, float aspect)
         0, 0, 0, 1
     }};
 
-    const Matrix rotation = multiply(&rotate_x, &rotate_y);
-    const Matrix placed = multiply(&away, &rotation);
+    const Matrix rotation =
+        multiply(&rotate_x, &rotate_y);
+
+    const Matrix placed =
+        multiply(&away, &rotation);
 
     return multiply(&projection, &placed);
 }
@@ -263,7 +372,10 @@ static float stick_value(int16_t value)
     return 0.0f;
 }
 
-static bool make_terrain(Terrain *terrain)
+static bool make_terrain(
+    Terrain *terrain,
+    const MCChunk *chunk
+)
 {
     NTSTATUS status = xsdk_shader_load(
         &terrain->vertex,
@@ -315,9 +427,12 @@ static bool make_terrain(Terrain *terrain)
         .depth_compare = XSDK_COMPARE_LESS_EQUAL
     };
 
-    xsdk_gpu_depth_stencil_state(&terrain->depth, &depth);
+    xsdk_gpu_depth_stencil_state(
+        &terrain->depth,
+        &depth
+    );
 
-    return make_terrain_mesh(terrain);
+    return make_terrain_mesh(terrain, chunk);
 }
 
 static void draw_terrain(
@@ -329,15 +444,23 @@ static void draw_terrain(
 )
 {
     xsdk_gpu_set_target(width, height);
-    xsdk_gpu_set_depth_stencil(&terrain->depth);
+
+    xsdk_gpu_set_depth_stencil(
+        &terrain->depth
+    );
 
     xsdk_gpu_set_shaders(
         &terrain->vertex,
         &terrain->pixel
     );
 
-    xsdk_built_shader_set_literals(&terrain_vert);
-    xsdk_built_shader_set_literals(&terrain_frag);
+    xsdk_built_shader_set_literals(
+        &terrain_vert
+    );
+
+    xsdk_built_shader_set_literals(
+        &terrain_frag
+    );
 
     xsdk_gpu_set_vertex_constants(
         TERRAIN_VERT_PUSH,
@@ -346,7 +469,8 @@ static void draw_terrain(
     );
 
     const uint32_t vertex_size =
-        terrain->face_count * 4 * VERTEX_FLOATS * sizeof(float);
+        terrain->face_count * 4 *
+        VERTEX_FLOATS * sizeof(float);
 
     xsdk_gpu_set_vertices(
         0,
@@ -371,7 +495,9 @@ static void draw_terrain(
 
 int main(void)
 {
-    xsdk_log_write("MC189_360: starting terrain");
+    xsdk_log_write(
+        "MC189_360: starting chunk renderer"
+    );
 
     NTSTATUS status = xsdk_splash_show(1500);
 
@@ -385,10 +511,34 @@ int main(void)
         return 1;
     }
 
+    MCChunk *chunk = mc_chunk_create(0, 0);
+
+    if (!chunk || !generate_chunk(chunk)) {
+        xsdk_log_write("Chunk generation failed");
+        mc_chunk_destroy(chunk);
+        xsdk_gpu_close();
+        return 1;
+    }
+
     static Terrain terrain = {0};
 
-    if (!make_terrain(&terrain)) {
-        xsdk_log_write("Terrain initialization failed");
+    if (!make_terrain(&terrain, chunk)) {
+        xsdk_log_write(
+            "Terrain initialization failed"
+        );
+
+        if (terrain.indices)
+            xsdk_gpu_free(terrain.indices);
+
+        if (terrain.vertices)
+            xsdk_gpu_free(terrain.vertices);
+
+        xsdk_shader_free(&terrain.pixel);
+        xsdk_shader_free(&terrain.vertex);
+
+        mc_chunk_destroy(chunk);
+        xsdk_gpu_close();
+
         return 1;
     }
 
@@ -405,11 +555,19 @@ int main(void)
 
     if (!NT_SUCCESS(status)) {
         xsdk_log_write("Display open failed");
+
+        xsdk_gpu_free(terrain.indices);
+        xsdk_gpu_free(terrain.vertices);
+        xsdk_shader_free(&terrain.pixel);
+        xsdk_shader_free(&terrain.vertex);
+        mc_chunk_destroy(chunk);
+        xsdk_gpu_close();
+
         return 1;
     }
 
     xsdk_log_write(
-        "Terrain ready: %u faces",
+        "Chunk ready: %u faces",
         (unsigned)terrain.face_count
     );
 
@@ -419,12 +577,19 @@ int main(void)
     while (true) {
         INPUT_STATE input = {0};
 
-        if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS &&
-            (input.gamepad.buttons & INPUT_GAMEPAD_BACK))
+        if (XamInputGetState(0, 0, &input) ==
+                ERROR_SUCCESS &&
+            (input.gamepad.buttons &
+                INPUT_GAMEPAD_BACK))
             break;
 
-        yaw += 0.035f * stick_value(input.gamepad.thumb_lx);
-        pitch -= 0.025f * stick_value(input.gamepad.thumb_ly);
+        yaw +=
+            0.035f *
+            stick_value(input.gamepad.thumb_lx);
+
+        pitch -=
+            0.025f *
+            stick_value(input.gamepad.thumb_ly);
 
         if (pitch < 0.15f)
             pitch = 0.15f;
@@ -440,7 +605,9 @@ int main(void)
         );
 
         if (!NT_SUCCESS(status)) {
-            xsdk_log_write("Present begin failed");
+            xsdk_log_write(
+                "Present begin failed"
+            );
             break;
         }
 
@@ -469,9 +636,13 @@ int main(void)
     xsdk_shader_free(&terrain.pixel);
     xsdk_shader_free(&terrain.vertex);
 
+    mc_chunk_destroy(chunk);
+
     xsdk_gpu_close();
 
-    xsdk_log_write("MC189_360: finished");
+    xsdk_log_write(
+        "MC189_360: finished"
+    );
 
     return 0;
 }
